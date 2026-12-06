@@ -27,14 +27,24 @@ export interface Hospital {
   created_at: string;
 }
 
+export interface HospitalAccount {
+  id: string;
+  hospital_id: string;
+  login_id: string;
+  role: MemberRole;
+  display_name: string;
+  doctor_id: string | null;
+}
+
 export interface HospitalMember {
   id: string;
   hospital_id: string;
-  user_id: string;
+  user_id?: string;
+  login_id?: string;
   role: MemberRole;
   display_name: string | null;
   doctor_id: string | null;
-  created_at: string;
+  created_at?: string;
 }
 
 export interface Doctor {

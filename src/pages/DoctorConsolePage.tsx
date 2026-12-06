@@ -22,7 +22,7 @@ function getTodayIso(): string {
 }
 
 export function DoctorConsolePage() {
-  const { hospital, user, loading } = useAuth();
+  const { hospital, sessionToken, loading, signOut } = useAuth();
   const [doctors, setDoctors] = useState<Doctor[]>([]);
   const [selectedDoctorId, setSelectedDoctorId] = useState('');
   const [tokens, setTokens] = useState<TokenRecord[]>([]);
@@ -34,32 +34,26 @@ export function DoctorConsolePage() {
   const hospitalId = hospital?.id;
 
   const loadData = useCallback(async () => {
-    if (!hospitalId) return;
-    const [docRes, tokRes] = await Promise.all([
-      supabase
-        .from('doctors')
-        .select('*')
-        .eq('hospital_id', hospitalId)
-        .eq('is_active', true)
-        .order('created_at', { ascending: true }),
-      supabase
-        .from('tokens')
-        .select('*')
-        .eq('hospital_id', hospitalId)
-        .eq('queue_date', getTodayIso())
-        .order('priority', { ascending: false })
-        .order('token_number', { ascending: true }),
-    ]);
+    if (!sessionToken) return;
+    const { data, error } = await supabase.rpc('get_reception_workspace', {
+      p_session_token: sessionToken,
+      p_queue_date: getTodayIso(),
+    });
 
-    if (docRes.data) {
-      const list = docRes.data as Doctor[];
-      setDoctors(list);
-      setSelectedDoctorId((prev) => prev || list[0]?.id || '');
+    if (error) {
+      if (error.message?.includes('SESSION_EXPIRED')) {
+        await signOut();
+      }
+      return;
     }
-    if (tokRes.data) {
-      setTokens(tokRes.data as TokenRecord[]);
+
+    if (data) {
+      const payload = data as { doctors: Doctor[]; tokens: TokenRecord[] };
+      setDoctors(payload.doctors || []);
+      setSelectedDoctorId((prev) => prev || payload.doctors?.[0]?.id || '');
+      setTokens(payload.tokens || []);
     }
-  }, [hospitalId]);
+  }, [sessionToken, signOut]);
 
   useEffect(() => {
     loadData();
@@ -71,17 +65,19 @@ export function DoctorConsolePage() {
       .channel(`doctor-console-${hospitalId}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'tokens', filter: `hospital_id=eq.${hospitalId}` },
-        () => loadData()
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'doctors', filter: `hospital_id=eq.${hospitalId}` },
+        {
+          event: '*',
+          schema: 'public',
+          table: 'public_doctor_queues',
+          filter: `hospital_id=eq.${hospitalId}`,
+        },
         () => loadData()
       )
       .subscribe();
 
+    const fallback = setInterval(loadData, 20000);
     return () => {
+      clearInterval(fallback);
       supabase.removeChannel(channel);
     };
   }, [hospitalId, loadData]);
@@ -96,19 +92,20 @@ export function DoctorConsolePage() {
 
   // Load past CRM visits for current patient
   useEffect(() => {
-    if (!currentPatient) {
+    if (!currentPatient || !sessionToken) {
       setPatientHistory([]);
       return;
     }
     supabase
-      .from('tokens')
-      .select('*')
-      .eq('patient_id', currentPatient.patient_id)
-      .neq('id', currentPatient.id)
-      .order('issued_at', { ascending: false })
-      .limit(5)
-      .then(({ data }) => setPatientHistory((data as TokenRecord[]) || []));
-  }, [currentPatient]);
+      .rpc('get_patient_visit_history', {
+        p_session_token: sessionToken,
+        p_patient_id: currentPatient.patient_id,
+      })
+      .then(({ data }) => {
+        const list = ((data as TokenRecord[]) || []).filter((h) => h.id !== currentPatient.id);
+        setPatientHistory(list.slice(0, 5));
+      });
+  }, [currentPatient, sessionToken]);
 
   if (loading) {
     return (
@@ -118,14 +115,15 @@ export function DoctorConsolePage() {
     );
   }
 
-  if (!user || !hospital) {
+  if (!sessionToken || !hospital) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-7 text-center space-y-4">
           <Stethoscope className="w-10 h-10 text-teal-600 mx-auto" />
           <h1 className="text-lg font-bold text-slate-900">Sign In Required</h1>
           <p className="text-xs text-slate-500">
-            Please sign in with your hospital account on the main Reception Setup screen first.
+            Please sign in with your Hospital Login ID and Password on the main Reception screen
+            first.
           </p>
           <Link
             to="/"
@@ -139,10 +137,10 @@ export function DoctorConsolePage() {
   }
 
   const handleCompleteAndCallNext = async () => {
-    if (!selectedDoctorId) return;
+    if (!selectedDoctorId || !sessionToken) return;
     setBusy(true);
-    await supabase.rpc('advance_doctor_queue', {
-      p_hospital_id: hospital.id,
+    await supabase.rpc('advance_doctor_queue_v2', {
+      p_session_token: sessionToken,
       p_doctor_id: selectedDoctorId,
       p_complete_current: Boolean(currentPatient),
       p_visit_notes: visitNotes || null,
@@ -155,11 +153,17 @@ export function DoctorConsolePage() {
   };
 
   const handleSkipCurrent = async () => {
-    if (!currentPatient) return;
+    if (!currentPatient || !sessionToken) return;
     setBusy(true);
-    await supabase.from('tokens').update({ status: 'skipped' }).eq('id', currentPatient.id);
-    await supabase.rpc('advance_doctor_queue', {
-      p_hospital_id: hospital.id,
+    await supabase.rpc('update_token_status_v2', {
+      p_session_token: sessionToken,
+      p_token_id: currentPatient.id,
+      p_status: 'skipped',
+      p_visit_notes: null,
+      p_next_visit_date: null,
+    });
+    await supabase.rpc('advance_doctor_queue_v2', {
+      p_session_token: sessionToken,
       p_doctor_id: selectedDoctorId,
       p_complete_current: false,
       p_visit_notes: null,
@@ -170,8 +174,12 @@ export function DoctorConsolePage() {
   };
 
   const handleStatusToggle = async (status: DoctorStatus) => {
-    if (!selectedDoctor) return;
-    await supabase.from('doctors').update({ status }).eq('id', selectedDoctor.id);
+    if (!selectedDoctor || !sessionToken) return;
+    await supabase.rpc('update_doctor_status_v2', {
+      p_session_token: sessionToken,
+      p_doctor_id: selectedDoctor.id,
+      p_status: status,
+    });
     await loadData();
   };
 

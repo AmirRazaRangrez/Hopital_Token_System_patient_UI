@@ -17,9 +17,9 @@
 ## 2. Important Functionalities (IMP)
 
 ### A. Multi-Tenant Hospital Onboarding & `.exe` Setup (`OnboardingPage`)
-- **Register New Hospital/Clinic:** Collects Hospital Name, Facility Type (`clinic` / `opd` / `hospital`), Phone, City, Address, Admin Email, **Admin Password**, and initial Doctor/Cabin details.
-- **Atomic Database Registration (`register_hospital_admin` RPC):** Creates the tenant record in `hospitals`, binds the user as `admin` in `hospital_members`, creates their first doctor, and initializes the public queue snapshot.
-- **Existing Hospital Login:** Allows multiple reception PCs or doctors at the same hospital to sign in using the hospital's admin credentials.
+- **Protected by Developer Authorization Password (`register_hospital_with_dev_key` RPC):** Verifies the Developer Password against an irreversible SHA-256 hash stored in `public.app_secrets` (never exposed in client JS or Git). Prevents unauthorized users from creating hospitals.
+- **Zero Email Verification / Zero SMTP Rate Limits:** Creates `hospitals`, `hospital_accounts` (salted SHA-256 hospital password), initial `doctors`, and a 30-day `hospital_sessions` token immediately without sending any confirmation emails.
+- **Existing Hospital Login (`login_hospital_account` RPC):** Allows multiple reception PCs or doctors at the same hospital to sign in using their Hospital Login ID / Email and Hospital Password.
 
 ### B. Reception Token Desk (`ReceptionDashboard` -> Token Desk)
 - **Smart Mobile Auto-Lookup:** Typing a patient's mobile number automatically checks the `patients` CRM table and pre-fills their Name, Age, Gender, and shows their past visit count.
@@ -92,7 +92,12 @@
 1. Create a new Supabase project.
 2. Open **SQL Editor -> New Query** in the new Supabase dashboard.
 3. Copy the entire contents of `supabase_migrations.sql` and click **Run**.
-4. *(Recommended for instant clinic onboarding)* In **Authentication -> Providers -> Email**, turn **OFF** *"Confirm email"*.
+4. *(Optional)* To rotate your Developer Registration Password, run:
+   ```sql
+   UPDATE public.app_secrets
+   SET value = encode(sha256(('medqueue_dev_salt:' || 'NEW_PASSWORD')::bytea), 'hex')
+   WHERE key = 'dev_registration_hash';
+   ```
 5. Replace the credentials in `.env.local`:
    ```env
    VITE_SUPABASE_URL=https://YOUR_NEW_PROJECT_ID.supabase.co

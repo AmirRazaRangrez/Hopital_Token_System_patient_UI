@@ -9,7 +9,7 @@ import { DoctorConsolePage } from './pages/DoctorConsolePage';
 import { SelfCheckinPage } from './pages/SelfCheckinPage';
 
 function ReceptionGate() {
-  const { loading, user, hospital } = useAuth();
+  const { loading, sessionToken, hospital } = useAuth();
 
   if (loading) {
     return (
@@ -22,7 +22,7 @@ function ReceptionGate() {
     );
   }
 
-  if (!user || !hospital) {
+  if (!sessionToken || !hospital) {
     return <OnboardingPage />;
   }
 

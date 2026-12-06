@@ -1,14 +1,15 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import type { Session, User } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabase';
-import type { Hospital, HospitalMember } from '../types/database';
+import type { Hospital, HospitalAccount } from '../types/database';
+
+const SESSION_STORAGE_KEY = 'medqueue_session_token';
 
 interface AuthContextValue {
   loading: boolean;
-  session: Session | null;
-  user: User | null;
+  sessionToken: string | null;
   hospital: Hospital | null;
-  membership: HospitalMember | null;
+  account: HospitalAccount | null;
+  setAuthSession: (token: string, hospital: Hospital, account: HospitalAccount) => void;
   refreshHospitalContext: () => Promise<void>;
   signOut: () => Promise<void>;
 }
@@ -17,88 +18,95 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
-  const [session, setSession] = useState<Session | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(SESSION_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
   const [hospital, setHospital] = useState<Hospital | null>(null);
-  const [membership, setMembership] = useState<HospitalMember | null>(null);
+  const [account, setAccount] = useState<HospitalAccount | null>(null);
 
-  const loadHospitalContext = useCallback(async (userId: string | undefined) => {
-    if (!userId) {
+  const loadFromToken = useCallback(async (token: string | null) => {
+    if (!token) {
       setHospital(null);
-      setMembership(null);
+      setAccount(null);
       return;
     }
 
-    const { data: memberRow, error: memberErr } = await supabase
-      .from('hospital_members')
-      .select('*')
-      .eq('user_id', userId)
-      .order('created_at', { ascending: true })
-      .limit(1)
-      .maybeSingle();
+    const { data, error } = await supabase.rpc('get_session_context', {
+      p_session_token: token,
+    });
 
-    if (memberErr || !memberRow) {
-      setMembership(null);
+    if (error || !data) {
+      try {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      setSessionToken(null);
       setHospital(null);
+      setAccount(null);
       return;
     }
 
-    setMembership(memberRow as HospitalMember);
-
-    const { data: hospRow } = await supabase
-      .from('hospitals')
-      .select('*')
-      .eq('id', memberRow.hospital_id)
-      .maybeSingle();
-
-    setHospital((hospRow as Hospital) || null);
+    const payload = data as { hospital: Hospital; account: HospitalAccount };
+    setHospital(payload.hospital);
+    setAccount(payload.account);
   }, []);
-
-  const refreshHospitalContext = useCallback(async () => {
-    const { data } = await supabase.auth.getSession();
-    setSession(data.session);
-    await loadHospitalContext(data.session?.user?.id);
-  }, [loadHospitalContext]);
 
   useEffect(() => {
     let mounted = true;
-
-    supabase.auth.getSession().then(async ({ data }) => {
-      if (!mounted) return;
-      setSession(data.session);
-      await loadHospitalContext(data.session?.user?.id);
+    loadFromToken(sessionToken).finally(() => {
       if (mounted) setLoading(false);
     });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession);
-      loadHospitalContext(nextSession?.user?.id).finally(() => {
-        if (mounted) setLoading(false);
-      });
-    });
-
     return () => {
       mounted = false;
-      subscription.unsubscribe();
     };
-  }, [loadHospitalContext]);
+  }, [loadFromToken, sessionToken]);
+
+  const setAuthSession = useCallback(
+    (token: string, nextHospital: Hospital, nextAccount: HospitalAccount) => {
+      try {
+        localStorage.setItem(SESSION_STORAGE_KEY, token);
+      } catch {
+        // ignore
+      }
+      setSessionToken(token);
+      setHospital(nextHospital);
+      setAccount(nextAccount);
+    },
+    []
+  );
+
+  const refreshHospitalContext = useCallback(async () => {
+    await loadFromToken(sessionToken);
+  }, [loadFromToken, sessionToken]);
 
   const signOut = useCallback(async () => {
-    await supabase.auth.signOut();
+    const tok = sessionToken;
+    try {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setSessionToken(null);
     setHospital(null);
-    setMembership(null);
-    setSession(null);
-  }, []);
+    setAccount(null);
+    if (tok) {
+      await supabase.rpc('logout_hospital_session', { p_session_token: tok });
+    }
+  }, [sessionToken]);
 
   return (
     <AuthContext.Provider
       value={{
         loading,
-        session,
-        user: session?.user ?? null,
+        sessionToken,
         hospital,
-        membership,
+        account,
+        setAuthSession,
         refreshHospitalContext,
         signOut,
       }}

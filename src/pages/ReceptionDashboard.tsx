@@ -58,7 +58,7 @@ function getTodayIso(): string {
 }
 
 export function ReceptionDashboard() {
-  const { hospital, membership, signOut, refreshHospitalContext } = useAuth();
+  const { hospital, account, sessionToken, signOut, refreshHospitalContext } = useAuth();
   const [activeTab, setActiveTab] = useState<TabId>('desk');
 
   const [doctors, setDoctors] = useState<Doctor[]>([]);
@@ -112,77 +112,67 @@ export function ReceptionDashboard() {
   const hospitalId = hospital?.id;
 
   const fetchCoreData = useCallback(async () => {
-    if (!hospitalId) return;
-    const today = getTodayIso();
-    const startOfMonth = `${today.slice(0, 7)}-01T00:00:00.000Z`;
+    if (!sessionToken) return;
+    const { data, error } = await supabase.rpc('get_reception_workspace', {
+      p_session_token: sessionToken,
+      p_queue_date: getTodayIso(),
+    });
 
-    const [docRes, tokenRes, countRes] = await Promise.all([
-      supabase
-        .from('doctors')
-        .select('*')
-        .eq('hospital_id', hospitalId)
-        .eq('is_active', true)
-        .order('created_at', { ascending: true }),
-      supabase
-        .from('tokens')
-        .select('*')
-        .eq('hospital_id', hospitalId)
-        .eq('queue_date', today)
-        .order('token_number', { ascending: true }),
-      supabase
-        .from('tokens')
-        .select('id', { count: 'exact', head: true })
-        .eq('hospital_id', hospitalId)
-        .gte('issued_at', startOfMonth),
-    ]);
+    if (error) {
+      if (error.message?.includes('SESSION_EXPIRED')) {
+        await signOut();
+      }
+      setLoadingData(false);
+      return;
+    }
 
-    if (docRes.data) {
-      const list = docRes.data as Doctor[];
-      setDoctors(list);
-      setSelectedDoctorId((prev) => prev || list[0]?.id || '');
-    }
-    if (tokenRes.data) {
-      setTodayTokens(tokenRes.data as TokenRecord[]);
-    }
-    if (typeof countRes.count === 'number') {
-      setMonthTokenCount(countRes.count);
+    if (data) {
+      const payload = data as {
+        doctors: Doctor[];
+        tokens: TokenRecord[];
+        month_token_count: number;
+      };
+      setDoctors(payload.doctors || []);
+      setSelectedDoctorId((prev) => prev || payload.doctors?.[0]?.id || '');
+      setTodayTokens(payload.tokens || []);
+      setMonthTokenCount(payload.month_token_count || 0);
     }
     setLoadingData(false);
-  }, [hospitalId]);
+  }, [sessionToken, signOut]);
 
   useEffect(() => {
     fetchCoreData();
   }, [fetchCoreData]);
 
-  // Real-time subscription for Reception Desk
+  // Real-time subscription via public_doctor_queues (zero-PII trigger table)
   useEffect(() => {
     if (!hospitalId) return;
     const channel = supabase
       .channel(`reception-sync-${hospitalId}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'tokens', filter: `hospital_id=eq.${hospitalId}` },
-        () => {
-          fetchCoreData();
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'doctors', filter: `hospital_id=eq.${hospitalId}` },
+        {
+          event: '*',
+          schema: 'public',
+          table: 'public_doctor_queues',
+          filter: `hospital_id=eq.${hospitalId}`,
+        },
         () => {
           fetchCoreData();
         }
       )
       .subscribe();
 
+    const fallback = setInterval(fetchCoreData, 20000);
     return () => {
+      clearInterval(fallback);
       supabase.removeChannel(channel);
     };
   }, [hospitalId, fetchCoreData]);
 
   // Auto-lookup returning patient when mobile number is typed
   useEffect(() => {
-    if (!hospitalId) return;
+    if (!sessionToken) return;
     const cleaned = mobile.replace(/[^0-9+]/g, '');
     if (cleaned.length < 6) {
       setMatchedPatient(null);
@@ -191,25 +181,18 @@ export function ReceptionDashboard() {
     }
 
     const timer = setTimeout(async () => {
-      const { data: pat } = await supabase
-        .from('patients')
-        .select('*')
-        .eq('hospital_id', hospitalId)
-        .eq('mobile', cleaned)
-        .maybeSingle();
+      const { data } = await supabase.rpc('lookup_patient_by_mobile', {
+        p_session_token: sessionToken,
+        p_mobile: cleaned,
+      });
 
-      if (pat) {
-        const p = pat as Patient;
-        setMatchedPatient(p);
-        setPatientName(p.name);
-        if (p.age) setAge(String(p.age));
-        if (p.gender) setGender(p.gender);
-
-        const { count } = await supabase
-          .from('tokens')
-          .select('id', { count: 'exact', head: true })
-          .eq('patient_id', p.id);
-        setMatchedVisitCount(count || 0);
+      if (data) {
+        const res = data as { patient: Patient; visit_count: number };
+        setMatchedPatient(res.patient);
+        setPatientName(res.patient.name);
+        if (res.patient.age) setAge(String(res.patient.age));
+        if (res.patient.gender) setGender(res.patient.gender);
+        setMatchedVisitCount(res.visit_count || 0);
       } else {
         setMatchedPatient(null);
         setMatchedVisitCount(0);
@@ -217,28 +200,19 @@ export function ReceptionDashboard() {
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [mobile, hospitalId]);
+  }, [mobile, sessionToken]);
 
   // Fetch CRM patient list
   const fetchCrmPatients = useCallback(async () => {
-    if (!hospitalId) return;
+    if (!sessionToken) return;
     setLoadingCrm(true);
-    let query = supabase
-      .from('patients')
-      .select('*')
-      .eq('hospital_id', hospitalId)
-      .order('updated_at', { ascending: false })
-      .limit(50);
-
-    const term = crmSearch.trim();
-    if (term) {
-      query = query.or(`mobile.ilike.%${term}%,name.ilike.%${term}%`);
-    }
-
-    const { data } = await query;
+    const { data } = await supabase.rpc('search_crm_patients', {
+      p_session_token: sessionToken,
+      p_search: crmSearch.trim(),
+    });
     setCrmPatients((data as Patient[]) || []);
     setLoadingCrm(false);
-  }, [hospitalId, crmSearch]);
+  }, [sessionToken, crmSearch]);
 
   useEffect(() => {
     if (activeTab === 'crm') {
@@ -247,12 +221,12 @@ export function ReceptionDashboard() {
   }, [activeTab, fetchCrmPatients]);
 
   const openPatientHistory = async (patient: Patient) => {
+    if (!sessionToken) return;
     setSelectedCrmPatient(patient);
-    const { data } = await supabase
-      .from('tokens')
-      .select('*')
-      .eq('patient_id', patient.id)
-      .order('issued_at', { ascending: false });
+    const { data } = await supabase.rpc('get_patient_visit_history', {
+      p_session_token: sessionToken,
+      p_patient_id: patient.id,
+    });
     setCrmHistory((data as TokenRecord[]) || []);
   };
 
@@ -265,13 +239,13 @@ export function ReceptionDashboard() {
 
   const handleIssueToken = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!hospitalId || !selectedDoctorId) return;
+    if (!sessionToken || !selectedDoctorId) return;
     setIssuing(true);
     setIssueError(null);
 
     try {
-      const { data, error } = await supabase.rpc('issue_token', {
-        p_hospital_id: hospitalId,
+      const { data, error } = await supabase.rpc('issue_token_v2', {
+        p_session_token: sessionToken,
         p_doctor_id: selectedDoctorId,
         p_patient_name: patientName,
         p_patient_mobile: mobile,
@@ -306,24 +280,21 @@ export function ReceptionDashboard() {
     notes?: string,
     nextVisit?: string
   ) => {
-    const patch: Partial<TokenRecord> = { status: nextStatus };
-    if (nextStatus === 'called' || nextStatus === 'in_consultation') {
-      patch.called_at = new Date().toISOString();
-    }
-    if (nextStatus === 'completed') {
-      patch.completed_at = new Date().toISOString();
-      if (notes !== undefined) patch.visit_notes = notes || null;
-      if (nextVisit !== undefined) patch.next_visit_date = nextVisit || null;
-    }
-
-    await supabase.from('tokens').update(patch).eq('id', token.id);
+    if (!sessionToken) return;
+    await supabase.rpc('update_token_status_v2', {
+      p_session_token: sessionToken,
+      p_token_id: token.id,
+      p_status: nextStatus,
+      p_visit_notes: notes ?? null,
+      p_next_visit_date: nextVisit || null,
+    });
     await fetchCoreData();
   };
 
   const handleCallNextForDoctor = async (doctorId: string) => {
-    if (!hospitalId) return;
-    await supabase.rpc('advance_doctor_queue', {
-      p_hospital_id: hospitalId,
+    if (!sessionToken) return;
+    await supabase.rpc('advance_doctor_queue_v2', {
+      p_session_token: sessionToken,
       p_doctor_id: doctorId,
       p_complete_current: true,
       p_visit_notes: null,
@@ -334,14 +305,14 @@ export function ReceptionDashboard() {
 
   const handleAddDoctor = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!hospitalId || !newDocName.trim()) return;
+    if (!sessionToken || !newDocName.trim()) return;
     setSavingDoctor(true);
-    await supabase.from('doctors').insert({
-      hospital_id: hospitalId,
-      name: newDocName.trim(),
-      specialty: newDocSpecialty.trim() || 'General Physician',
-      room_number: newDocRoom.trim() || 'Room 1',
-      avg_consult_mins: Math.max(2, parseInt(newDocMins, 10) || 10),
+    await supabase.rpc('add_doctor_v2', {
+      p_session_token: sessionToken,
+      p_name: newDocName.trim(),
+      p_specialty: newDocSpecialty.trim() || 'General Physician',
+      p_room_number: newDocRoom.trim() || 'Room 1',
+      p_avg_consult_mins: Math.max(2, parseInt(newDocMins, 10) || 10),
     });
     setNewDocName('');
     setNewDocSpecialty('');
@@ -352,23 +323,26 @@ export function ReceptionDashboard() {
   };
 
   const handleToggleDoctorStatus = async (doc: Doctor, status: DoctorStatus) => {
-    await supabase.from('doctors').update({ status }).eq('id', doc.id);
+    if (!sessionToken) return;
+    await supabase.rpc('update_doctor_status_v2', {
+      p_session_token: sessionToken,
+      p_doctor_id: doc.id,
+      p_status: status,
+    });
     await fetchCoreData();
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!hospitalId) return;
+    if (!sessionToken) return;
     setPublicBaseUrl(publicUrlInput);
-    await supabase
-      .from('hospitals')
-      .update({
-        phone: hospitalPhoneInput || null,
-        address: hospitalAddressInput || null,
-        city: hospitalCityInput || null,
-        self_checkin_enabled: selfCheckinEnabled,
-      })
-      .eq('id', hospitalId);
+    await supabase.rpc('update_hospital_settings_v2', {
+      p_session_token: sessionToken,
+      p_phone: hospitalPhoneInput || null,
+      p_address: hospitalAddressInput || null,
+      p_city: hospitalCityInput || null,
+      p_self_checkin_enabled: selfCheckinEnabled,
+    });
     await refreshHospitalContext();
     setSettingsSavedMsg('Settings saved successfully.');
     setTimeout(() => setSettingsSavedMsg(null), 2500);
@@ -444,7 +418,7 @@ export function ReceptionDashboard() {
               <div className="min-w-0">
                 <h1 className="text-sm font-bold text-slate-900 truncate">{hospital.name}</h1>
                 <p className="text-[11px] text-slate-500 capitalize">
-                  {hospital.facility_type} • {membership?.display_name || 'Reception'}
+                  {hospital.facility_type} • {account?.display_name || 'Reception'}
                 </p>
               </div>
             </div>
@@ -558,7 +532,7 @@ export function ReceptionDashboard() {
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs">
-                <p className="text-xs font-medium text-slate-500">Waiting in Queue</p>
+                <p className="text-xs font-medium text-slate-500">Waiting Now</p>
                 <p className="text-2xl font-extrabold text-amber-600 mt-1">{stats.waiting}</p>
               </div>
               <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs">

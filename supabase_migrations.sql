@@ -4,18 +4,30 @@
 -- HOW TO MIGRATE TO A NEW SUPABASE PROJECT:
 -- 1. Create a new project in Supabase.
 -- 2. Open SQL Editor -> New Query -> Paste this ENTIRE file -> Click "Run".
--- 3. Go to Authentication -> Providers -> Email:
---    (Recommended) Turn OFF "Confirm email" for instant hospital registration,
---    or keep it ON if you want email verification before first setup.
--- 4. Copy your new Project URL and Publishable Key into .env.local:
+--    (Safe to re-run on an existing project; uses IF NOT EXISTS & DO blocks.)
+-- 3. Copy your Project URL and Publishable Key into .env.local:
 --      VITE_SUPABASE_URL=https://YOUR_PROJECT_ID.supabase.co
 --      VITE_SUPABASE_ANON_KEY=YOUR_PUBLISHABLE_OR_ANON_KEY
+--
+-- HOW TO CHANGE YOUR DEVELOPER REGISTRATION PASSWORD LATER:
+--   UPDATE public.app_secrets
+--   SET value = encode(sha256(('medqueue_dev_salt:' || 'YOUR_NEW_PASSWORD')::bytea), 'hex')
+--   WHERE key = 'dev_registration_hash';
 -- ============================================================================
 
--- 1. EXTENSIONS
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
+-- 1. PRIVATE SECRETS & CORE TABLES
 
--- 2. TABLES
+-- Private configuration table (RLS enabled with ZERO policies -> inaccessible to clients)
+CREATE TABLE IF NOT EXISTS public.app_secrets (
+  key text PRIMARY KEY,
+  value text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Developer Registration Password Hash (SHA-256 of 'medqueue_dev_salt:<password>')
+INSERT INTO public.app_secrets (key, value)
+VALUES ('dev_registration_hash', '5ddfc3d69c32bde76bcc0421c5d00252019862f40222713ddbcf76bd82651e1d')
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
 
 -- Hospitals / Clinics / OPDs (Multi-tenant root table)
 CREATE TABLE IF NOT EXISTS public.hospitals (
@@ -47,7 +59,28 @@ CREATE TABLE IF NOT EXISTS public.doctors (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- Staff / Admins linked to Auth Users
+-- Hospital Staff Accounts (Zero email verification / zero SMTP rate limits)
+CREATE TABLE IF NOT EXISTS public.hospital_accounts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  hospital_id uuid NOT NULL REFERENCES public.hospitals(id) ON DELETE CASCADE,
+  login_id text UNIQUE NOT NULL,
+  password_hash text NOT NULL,
+  role text NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'reception', 'doctor')),
+  display_name text NOT NULL DEFAULT 'Reception Admin',
+  doctor_id uuid REFERENCES public.doctors(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Hospital Auth Sessions (30-day tokens verified inside SECURITY DEFINER RPCs)
+CREATE TABLE IF NOT EXISTS public.hospital_sessions (
+  token text PRIMARY KEY,
+  hospital_id uuid NOT NULL REFERENCES public.hospitals(id) ON DELETE CASCADE,
+  account_id uuid NOT NULL REFERENCES public.hospital_accounts(id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL DEFAULT (now() + interval '30 days'),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Legacy compatibility table (kept if present from earlier migration)
 CREATE TABLE IF NOT EXISTS public.hospital_members (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   hospital_id uuid NOT NULL REFERENCES public.hospitals(id) ON DELETE CASCADE,
@@ -116,9 +149,10 @@ CREATE TABLE IF NOT EXISTS public.public_doctor_queues (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
--- 3. INDEXES FOR PERFORMANCE (500+ Hospitals & Fast CRM Search)
+-- 2. INDEXES FOR PERFORMANCE (500+ Hospitals & Fast CRM Search)
 CREATE INDEX IF NOT EXISTS idx_hospitals_slug ON public.hospitals (slug);
-CREATE INDEX IF NOT EXISTS idx_hospital_members_user ON public.hospital_members (user_id);
+CREATE INDEX IF NOT EXISTS idx_hospital_accounts_login ON public.hospital_accounts (login_id);
+CREATE INDEX IF NOT EXISTS idx_hospital_sessions_exp ON public.hospital_sessions (expires_at);
 CREATE INDEX IF NOT EXISTS idx_doctors_hospital ON public.doctors (hospital_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_patients_hospital_mobile ON public.patients (hospital_id, mobile);
 CREATE INDEX IF NOT EXISTS idx_tokens_hospital_date ON public.tokens (hospital_id, queue_date, status);
@@ -126,24 +160,79 @@ CREATE INDEX IF NOT EXISTS idx_tokens_tracking_code ON public.tokens (tracking_c
 CREATE INDEX IF NOT EXISTS idx_tokens_patient_history ON public.tokens (patient_id, issued_at DESC);
 CREATE INDEX IF NOT EXISTS idx_public_queues_hospital ON public.public_doctor_queues (hospital_id);
 
--- 4. HELPER FUNCTIONS (SECURITY DEFINER)
+-- 3. PASSWORD, TOKEN & SNAPSHOT HELPER FUNCTIONS
 
-CREATE OR REPLACE FUNCTION public.is_hospital_member(p_hospital_id uuid)
+CREATE OR REPLACE FUNCTION public.hash_staff_password(p_password text)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_salt text;
+  v_hash text;
+BEGIN
+  v_salt := replace(gen_random_uuid()::text, '-', '');
+  v_hash := encode(sha256((v_salt || ':' || p_password)::bytea), 'hex');
+  RETURN v_salt || '$' || v_hash;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.verify_staff_password(p_password text, p_stored text)
 RETURNS boolean
-LANGUAGE sql
-STABLE
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_salt text;
+  v_expected text;
+  v_actual text;
+BEGIN
+  v_salt := split_part(p_stored, '$', 1);
+  v_expected := split_part(p_stored, '$', 2);
+  IF v_salt = '' OR v_expected = '' THEN
+    RETURN false;
+  END IF;
+  v_actual := encode(sha256((v_salt || ':' || COALESCE(p_password, ''))::bytea), 'hex');
+  RETURN v_actual = v_expected;
+END;
+$$;
+
+-- Generate Safe Random Tracking Code (uses pg_catalog built-ins only)
+CREATE OR REPLACE FUNCTION public.generate_tracking_code()
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RETURN 'tk-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 10);
+END;
+$$;
+
+-- Validate active hospital session token
+CREATE OR REPLACE FUNCTION public.require_hospital_session(p_session_token text)
+RETURNS public.hospital_sessions
+LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-  SELECT EXISTS (
-    SELECT 1
-    FROM public.hospital_members
-    WHERE hospital_id = p_hospital_id
-      AND user_id = auth.uid()
-  );
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+BEGIN
+  IF NULLIF(trim(COALESCE(p_session_token, '')), '') IS NULL THEN
+    RAISE EXCEPTION 'SESSION_EXPIRED: Please sign in again.';
+  END IF;
+
+  SELECT * INTO v_session
+  FROM public.hospital_sessions
+  WHERE token = trim(p_session_token)
+    AND expires_at > now();
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'SESSION_EXPIRED: Session invalid or expired. Please sign in again.';
+  END IF;
+
+  RETURN v_session;
+END;
 $$;
 
--- Helper to refresh the zero-PII public queue snapshot for a doctor
+-- Refresh zero-PII public queue snapshot for a doctor
 CREATE OR REPLACE FUNCTION public.refresh_public_doctor_queue(p_doctor_id uuid)
 RETURNS void
 LANGUAGE plpgsql
@@ -162,7 +251,6 @@ BEGIN
     RETURN;
   END IF;
 
-  -- Active token being served right now (in_consultation or called)
   SELECT t.token_number, t.status
   INTO v_current_num, v_current_status
   FROM public.tokens t
@@ -175,11 +263,8 @@ BEGIN
     t.token_number ASC
   LIMIT 1;
 
-  -- Next waiting token numbers (numbers only, no patient PII)
-  SELECT
-    COALESCE(jsonb_agg(sub.token_number), '[]'::jsonb),
-    COUNT(*)::integer
-  INTO v_waiting, v_waiting_count
+  SELECT COALESCE(jsonb_agg(sub.token_number), '[]'::jsonb)
+  INTO v_waiting
   FROM (
     SELECT t.token_number
     FROM public.tokens t
@@ -190,7 +275,6 @@ BEGIN
     LIMIT 10
   ) sub;
 
-  -- Recompute true waiting count (in case > 10)
   SELECT COUNT(*)::integer
   INTO v_waiting_count
   FROM public.tokens t
@@ -223,7 +307,6 @@ BEGIN
 END;
 $$;
 
--- Trigger functions to keep public_doctor_queues always synced
 CREATE OR REPLACE FUNCTION public.trg_sync_queue_from_token()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -269,70 +352,49 @@ CREATE TRIGGER trg_doctors_sync_queue
 AFTER INSERT OR UPDATE ON public.doctors
 FOR EACH ROW EXECUTE FUNCTION public.trg_sync_queue_from_doctor();
 
--- 5. ROW-LEVEL SECURITY (RLS)
+-- 4. STRICT ROW-LEVEL SECURITY (RLS)
 
+ALTER TABLE public.app_secrets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.hospitals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.doctors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.hospital_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.hospital_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.hospital_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.patients ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.public_doctor_queues ENABLE ROW LEVEL SECURITY;
 
--- Hospitals: Only members can view/update their own hospital
+-- Remove legacy auth-user policies if upgrading from v1
 DROP POLICY IF EXISTS "members_select_hospital" ON public.hospitals;
-CREATE POLICY "members_select_hospital" ON public.hospitals
-  FOR SELECT TO authenticated
-  USING (public.is_hospital_member(id));
-
 DROP POLICY IF EXISTS "members_update_hospital" ON public.hospitals;
-CREATE POLICY "members_update_hospital" ON public.hospitals
-  FOR UPDATE TO authenticated
-  USING (public.is_hospital_member(id))
-  WITH CHECK (public.is_hospital_member(id));
-
--- Hospital members: Users can read their own memberships & hospital teammates
 DROP POLICY IF EXISTS "members_select_self_or_hospital" ON public.hospital_members;
-CREATE POLICY "members_select_self_or_hospital" ON public.hospital_members
-  FOR SELECT TO authenticated
-  USING (user_id = auth.uid() OR public.is_hospital_member(hospital_id));
-
--- Doctors: Members can manage their hospital's doctors
 DROP POLICY IF EXISTS "members_all_doctors" ON public.doctors;
-CREATE POLICY "members_all_doctors" ON public.doctors
-  FOR ALL TO authenticated
-  USING (public.is_hospital_member(hospital_id))
-  WITH CHECK (public.is_hospital_member(hospital_id));
-
--- Patients CRM: Strictly private to authenticated hospital staff
 DROP POLICY IF EXISTS "members_all_patients" ON public.patients;
-CREATE POLICY "members_all_patients" ON public.patients
-  FOR ALL TO authenticated
-  USING (public.is_hospital_member(hospital_id))
-  WITH CHECK (public.is_hospital_member(hospital_id));
-
--- Tokens: Strictly private to authenticated hospital staff
 DROP POLICY IF EXISTS "members_all_tokens" ON public.tokens;
-CREATE POLICY "members_all_tokens" ON public.tokens
-  FOR ALL TO authenticated
-  USING (public.is_hospital_member(hospital_id))
-  WITH CHECK (public.is_hospital_member(hospital_id));
 
--- Public Zero-PII Queue Snapshots: Anyone can read & subscribe via Realtime
+-- Note: app_secrets, hospital_accounts, hospital_sessions, patients, tokens, hospitals, doctors
+-- have NO public anon SELECT policies, so raw REST queries cannot access sensitive hospital or patient data.
+-- All staff access goes through session-validated SECURITY DEFINER RPCs below.
+
+-- Public Zero-PII Queue Snapshots: Safe for Realtime listeners on Patient Phone & TV
 DROP POLICY IF EXISTS "public_read_queue_snapshots" ON public.public_doctor_queues;
 CREATE POLICY "public_read_queue_snapshots" ON public.public_doctor_queues
   FOR SELECT TO anon, authenticated
   USING (true);
 
--- 6. APPLICATION RPC FUNCTIONS
+-- 5. AUTHENTICATION & ONBOARDING RPCs (NO EMAIL VERIFICATION NEEDED)
 
--- A. Register New Hospital + Admin Membership + First Doctor (Atomic Onboarding)
-CREATE OR REPLACE FUNCTION public.register_hospital_admin(
+-- A. Register Hospital Protected by Developer Password
+CREATE OR REPLACE FUNCTION public.register_hospital_with_dev_key(
+  p_developer_password text,
   p_hospital_name text,
   p_facility_type text DEFAULT 'clinic',
   p_phone text DEFAULT NULL,
   p_address text DEFAULT NULL,
   p_city text DEFAULT NULL,
-  p_admin_name text DEFAULT 'Admin',
+  p_admin_name text DEFAULT 'Reception Admin',
+  p_login_id text DEFAULT NULL,
+  p_hospital_password text DEFAULT NULL,
   p_first_doctor_name text DEFAULT 'Dr. General OPD',
   p_first_doctor_specialty text DEFAULT 'General Physician',
   p_first_doctor_room text DEFAULT 'Room 1'
@@ -343,80 +405,300 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_user_id uuid := auth.uid();
-  v_user_email text;
+  v_expected_dev_hash text;
+  v_provided_dev_hash text;
+  v_clean_login text;
   v_base_slug text;
   v_slug text;
-  v_hospital_id uuid;
+  v_hospital public.hospitals%ROWTYPE;
+  v_account public.hospital_accounts%ROWTYPE;
   v_doctor_id uuid;
-  v_suffix text;
+  v_session_token text;
 BEGIN
-  IF v_user_id IS NULL THEN
-    RAISE EXCEPTION 'Authentication required to register a hospital.';
+  -- 1. Verify Developer Authorization Password
+  SELECT value INTO v_expected_dev_hash
+  FROM public.app_secrets
+  WHERE key = 'dev_registration_hash';
+
+  v_provided_dev_hash := encode(sha256(('medqueue_dev_salt:' || COALESCE(p_developer_password, ''))::bytea), 'hex');
+
+  IF v_expected_dev_hash IS NULL OR v_provided_dev_hash <> v_expected_dev_hash THEN
+    RAISE EXCEPTION 'Invalid Developer Password. Only authorized installations can register a hospital.';
   END IF;
 
-  SELECT email INTO v_user_email FROM auth.users WHERE id = v_user_id;
+  -- 2. Validate Hospital Name & Credentials
+  IF NULLIF(trim(COALESCE(p_hospital_name, '')), '') IS NULL THEN
+    RAISE EXCEPTION 'Hospital / Clinic Name is required.';
+  END IF;
 
-  -- Build unique URL slug
-  v_base_slug := trim(both '-' FROM regexp_replace(lower(COALESCE(p_hospital_name, 'clinic')), '[^a-z0-9]+', '-', 'g'));
+  v_clean_login := lower(trim(COALESCE(p_login_id, '')));
+  IF length(v_clean_login) < 3 THEN
+    RAISE EXCEPTION 'Hospital Login ID / Email must be at least 3 characters.';
+  END IF;
+
+  IF length(COALESCE(p_hospital_password, '')) < 4 THEN
+    RAISE EXCEPTION 'Hospital Admin Password must be at least 4 characters.';
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM public.hospital_accounts WHERE login_id = v_clean_login) THEN
+    RAISE EXCEPTION 'This Hospital Login ID / Email is already registered. Please use Existing Hospital Login.';
+  END IF;
+
+  -- 3. Create Unique Slug & Hospital
+  v_base_slug := trim(both '-' FROM regexp_replace(lower(p_hospital_name), '[^a-z0-9]+', '-', 'g'));
   IF v_base_slug = '' THEN
     v_base_slug := 'clinic';
   END IF;
-  v_suffix := substr(replace(gen_random_uuid()::text, '-', ''), 1, 4);
-  v_slug := v_base_slug || '-' || v_suffix;
+  v_slug := v_base_slug || '-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 4);
 
   INSERT INTO public.hospitals (
-    name, slug, facility_type, phone, email, address, city, created_by
-  ) VALUES (
+    name, slug, facility_type, phone, email, address, city
+  )
+  VALUES (
     trim(p_hospital_name),
     v_slug,
     CASE WHEN p_facility_type IN ('clinic', 'opd', 'hospital') THEN p_facility_type ELSE 'clinic' END,
-    p_phone,
-    v_user_email,
-    p_address,
-    p_city,
-    v_user_id
+    NULLIF(trim(COALESCE(p_phone, '')), ''),
+    v_clean_login,
+    NULLIF(trim(COALESCE(p_address, '')), ''),
+    NULLIF(trim(COALESCE(p_city, '')), '')
   )
-  RETURNING id INTO v_hospital_id;
+  RETURNING * INTO v_hospital;
 
-  INSERT INTO public.hospital_members (hospital_id, user_id, role, display_name)
-  VALUES (v_hospital_id, v_user_id, 'admin', COALESCE(NULLIF(trim(p_admin_name), ''), 'Reception Admin'));
+  -- 4. Create Hospital Admin Account
+  INSERT INTO public.hospital_accounts (
+    hospital_id, login_id, password_hash, role, display_name
+  )
+  VALUES (
+    v_hospital.id,
+    v_clean_login,
+    public.hash_staff_password(p_hospital_password),
+    'admin',
+    COALESCE(NULLIF(trim(COALESCE(p_admin_name, '')), ''), 'Reception Admin')
+  )
+  RETURNING * INTO v_account;
 
+  -- 5. Create Initial Doctor / OPD Cabin
   INSERT INTO public.doctors (hospital_id, name, specialty, room_number)
   VALUES (
-    v_hospital_id,
-    COALESCE(NULLIF(trim(p_first_doctor_name), ''), 'Dr. General OPD'),
-    COALESCE(NULLIF(trim(p_first_doctor_specialty), ''), 'General Physician'),
-    COALESCE(NULLIF(trim(p_first_doctor_room), ''), 'Room 1')
+    v_hospital.id,
+    COALESCE(NULLIF(trim(COALESCE(p_first_doctor_name, '')), ''), 'Dr. General OPD'),
+    COALESCE(NULLIF(trim(COALESCE(p_first_doctor_specialty, '')), ''), 'General Physician'),
+    COALESCE(NULLIF(trim(COALESCE(p_first_doctor_room, '')), ''), 'Room 1')
   )
   RETURNING id INTO v_doctor_id;
 
   PERFORM public.refresh_public_doctor_queue(v_doctor_id);
 
+  -- 6. Issue 30-Day Session Token
+  v_session_token := 'mqs_' || replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '');
+  INSERT INTO public.hospital_sessions (token, hospital_id, account_id)
+  VALUES (v_session_token, v_hospital.id, v_account.id);
+
   RETURN jsonb_build_object(
-    'hospital_id', v_hospital_id,
-    'slug', v_slug,
-    'doctor_id', v_doctor_id
+    'session_token', v_session_token,
+    'hospital', to_jsonb(v_hospital),
+    'account', jsonb_build_object(
+      'id', v_account.id,
+      'hospital_id', v_account.hospital_id,
+      'login_id', v_account.login_id,
+      'role', v_account.role,
+      'display_name', v_account.display_name,
+      'doctor_id', v_account.doctor_id
+    )
   );
 END;
 $$;
 
--- B. Generate Safe Random Tracking Code (uses pg_catalog built-ins only)
-CREATE OR REPLACE FUNCTION public.generate_tracking_code()
-RETURNS text
+-- B. Existing Hospital Login (Email / Login ID + Password)
+CREATE OR REPLACE FUNCTION public.login_hospital_account(
+  p_login_id text,
+  p_password text
+)
+RETURNS jsonb
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
-  v_code text;
+  v_account public.hospital_accounts%ROWTYPE;
+  v_hospital public.hospitals%ROWTYPE;
+  v_session_token text;
 BEGIN
-  v_code := 'tk-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 10);
-  RETURN v_code;
+  SELECT * INTO v_account
+  FROM public.hospital_accounts
+  WHERE login_id = lower(trim(COALESCE(p_login_id, '')));
+
+  IF NOT FOUND OR NOT public.verify_staff_password(p_password, v_account.password_hash) THEN
+    RAISE EXCEPTION 'Invalid Hospital Login ID or Password.';
+  END IF;
+
+  SELECT * INTO v_hospital FROM public.hospitals WHERE id = v_account.hospital_id;
+
+  v_session_token := 'mqs_' || replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '');
+  INSERT INTO public.hospital_sessions (token, hospital_id, account_id)
+  VALUES (v_session_token, v_hospital.id, v_account.id);
+
+  RETURN jsonb_build_object(
+    'session_token', v_session_token,
+    'hospital', to_jsonb(v_hospital),
+    'account', jsonb_build_object(
+      'id', v_account.id,
+      'hospital_id', v_account.hospital_id,
+      'login_id', v_account.login_id,
+      'role', v_account.role,
+      'display_name', v_account.display_name,
+      'doctor_id', v_account.doctor_id
+    )
+  );
 END;
 $$;
 
--- C. Atomic Issue Token (Enforces Plan Limit + Updates CRM + Prevents Duplicates)
-CREATE OR REPLACE FUNCTION public.issue_token(
-  p_hospital_id uuid,
+-- C. Restore Session Context on Page / .exe Reload
+CREATE OR REPLACE FUNCTION public.get_session_context(p_session_token text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+  v_hospital public.hospitals%ROWTYPE;
+  v_account public.hospital_accounts%ROWTYPE;
+BEGIN
+  IF NULLIF(trim(COALESCE(p_session_token, '')), '') IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT * INTO v_session
+  FROM public.hospital_sessions
+  WHERE token = trim(p_session_token)
+    AND expires_at > now();
+
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT * INTO v_hospital FROM public.hospitals WHERE id = v_session.hospital_id;
+  SELECT * INTO v_account FROM public.hospital_accounts WHERE id = v_session.account_id;
+
+  IF v_hospital.id IS NULL OR v_account.id IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'hospital', to_jsonb(v_hospital),
+    'account', jsonb_build_object(
+      'id', v_account.id,
+      'hospital_id', v_account.hospital_id,
+      'login_id', v_account.login_id,
+      'role', v_account.role,
+      'display_name', v_account.display_name,
+      'doctor_id', v_account.doctor_id
+    )
+  );
+END;
+$$;
+
+-- D. Logout Session
+CREATE OR REPLACE FUNCTION public.logout_hospital_session(p_session_token text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  DELETE FROM public.hospital_sessions WHERE token = trim(COALESCE(p_session_token, ''));
+END;
+$$;
+
+-- 6. RECEPTION, DOCTOR & CRM RPCs (SESSION-AUTHENTICATED)
+
+-- E. Load Reception / Doctor Workspace Data
+CREATE OR REPLACE FUNCTION public.get_reception_workspace(
+  p_session_token text,
+  p_queue_date date DEFAULT CURRENT_DATE
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+  v_doctors jsonb;
+  v_tokens jsonb;
+  v_month_count integer;
+BEGIN
+  v_session := public.require_hospital_session(p_session_token);
+
+  SELECT COALESCE(jsonb_agg(d ORDER BY d.created_at ASC), '[]'::jsonb)
+  INTO v_doctors
+  FROM public.doctors d
+  WHERE d.hospital_id = v_session.hospital_id
+    AND d.is_active = true;
+
+  SELECT COALESCE(jsonb_agg(t ORDER BY t.token_number ASC), '[]'::jsonb)
+  INTO v_tokens
+  FROM public.tokens t
+  WHERE t.hospital_id = v_session.hospital_id
+    AND t.queue_date = p_queue_date;
+
+  SELECT COUNT(*)::integer INTO v_month_count
+  FROM public.tokens
+  WHERE hospital_id = v_session.hospital_id
+    AND date_trunc('month', issued_at) = date_trunc('month', now());
+
+  RETURN jsonb_build_object(
+    'doctors', v_doctors,
+    'tokens', v_tokens,
+    'month_token_count', v_month_count
+  );
+END;
+$$;
+
+-- F. Lookup Returning Patient by Mobile (Instant Auto-Fill)
+CREATE OR REPLACE FUNCTION public.lookup_patient_by_mobile(
+  p_session_token text,
+  p_mobile text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+  v_clean_mobile text;
+  v_patient public.patients%ROWTYPE;
+  v_visit_count integer;
+BEGIN
+  v_session := public.require_hospital_session(p_session_token);
+  v_clean_mobile := regexp_replace(COALESCE(p_mobile, ''), '[^0-9+]', '', 'g');
+
+  SELECT * INTO v_patient
+  FROM public.patients
+  WHERE hospital_id = v_session.hospital_id
+    AND mobile = v_clean_mobile;
+
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT COUNT(*)::integer INTO v_visit_count
+  FROM public.tokens
+  WHERE patient_id = v_patient.id;
+
+  RETURN jsonb_build_object(
+    'patient', to_jsonb(v_patient),
+    'visit_count', v_visit_count
+  );
+END;
+$$;
+
+-- G. Atomic Issue Token (Enforces Free Plan Quota + Updates CRM + Prevents Duplicates)
+CREATE OR REPLACE FUNCTION public.issue_token_v2(
+  p_session_token text,
   p_doctor_id uuid,
   p_patient_name text,
   p_patient_mobile text,
@@ -431,6 +713,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
   v_hospital public.hospitals%ROWTYPE;
   v_month_count integer;
   v_clean_mobile text;
@@ -439,19 +722,23 @@ DECLARE
   v_tracking_code text;
   v_token public.tokens%ROWTYPE;
 BEGIN
-  IF NOT public.is_hospital_member(p_hospital_id) THEN
-    RAISE EXCEPTION 'Access denied for this hospital.';
-  END IF;
+  v_session := public.require_hospital_session(p_session_token);
 
-  SELECT * INTO v_hospital FROM public.hospitals WHERE id = p_hospital_id;
+  SELECT * INTO v_hospital FROM public.hospitals WHERE id = v_session.hospital_id;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Hospital not found.';
   END IF;
 
-  -- Check Monthly SaaS Plan Quota
+  IF NOT EXISTS (
+    SELECT 1 FROM public.doctors
+    WHERE id = p_doctor_id AND hospital_id = v_hospital.id AND is_active = true
+  ) THEN
+    RAISE EXCEPTION 'Selected doctor does not belong to this hospital.';
+  END IF;
+
   SELECT COUNT(*)::integer INTO v_month_count
   FROM public.tokens
-  WHERE hospital_id = p_hospital_id
+  WHERE hospital_id = v_hospital.id
     AND date_trunc('month', issued_at) = date_trunc('month', now());
 
   IF v_hospital.plan_tier = 'free' AND v_month_count >= v_hospital.monthly_token_limit THEN
@@ -463,10 +750,9 @@ BEGIN
     RAISE EXCEPTION 'Please enter a valid patient mobile number.';
   END IF;
 
-  -- Upsert Patient CRM Record
   INSERT INTO public.patients (hospital_id, mobile, name, age, gender)
   VALUES (
-    p_hospital_id,
+    v_hospital.id,
     v_clean_mobile,
     trim(p_patient_name),
     p_age,
@@ -479,13 +765,12 @@ BEGIN
     updated_at = now()
   RETURNING id INTO v_patient_id;
 
-  -- Advisory lock guarantees sequential token numbers even across multiple PCs
-  PERFORM pg_advisory_xact_lock(hashtext(p_hospital_id::text || ':' || p_doctor_id::text || ':' || CURRENT_DATE::text));
+  PERFORM pg_advisory_xact_lock(hashtext(v_hospital.id::text || ':' || p_doctor_id::text || ':' || CURRENT_DATE::text));
 
   SELECT COALESCE(MAX(token_number), 0) + 1
   INTO v_next_num
   FROM public.tokens
-  WHERE hospital_id = p_hospital_id
+  WHERE hospital_id = v_hospital.id
     AND doctor_id = p_doctor_id
     AND queue_date = CURRENT_DATE;
 
@@ -497,7 +782,7 @@ BEGIN
     priority, status, reason
   )
   VALUES (
-    p_hospital_id,
+    v_hospital.id,
     p_doctor_id,
     v_patient_id,
     CURRENT_DATE,
@@ -508,7 +793,7 @@ BEGIN
     CASE WHEN p_visit_type IN ('walk_in', 'appointment', 'emergency') THEN p_visit_type ELSE 'walk_in' END,
     CASE WHEN p_visit_type = 'emergency' THEN 1 ELSE 0 END,
     'waiting',
-    p_reason
+    NULLIF(trim(COALESCE(p_reason, '')), '')
   )
   RETURNING * INTO v_token;
 
@@ -516,9 +801,47 @@ BEGIN
 END;
 $$;
 
--- D. Advance Queue (Complete current patient & Call Next waiting patient)
-CREATE OR REPLACE FUNCTION public.advance_doctor_queue(
-  p_hospital_id uuid,
+-- H. Update Individual Token Status
+CREATE OR REPLACE FUNCTION public.update_token_status_v2(
+  p_session_token text,
+  p_token_id uuid,
+  p_status text,
+  p_visit_notes text DEFAULT NULL,
+  p_next_visit_date date DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+  v_token public.tokens%ROWTYPE;
+BEGIN
+  v_session := public.require_hospital_session(p_session_token);
+
+  UPDATE public.tokens
+  SET
+    status = p_status,
+    called_at = CASE WHEN p_status IN ('called', 'in_consultation') THEN now() ELSE called_at END,
+    completed_at = CASE WHEN p_status = 'completed' THEN now() ELSE completed_at END,
+    visit_notes = CASE WHEN p_status = 'completed' AND p_visit_notes IS NOT NULL THEN NULLIF(trim(p_visit_notes), '') ELSE visit_notes END,
+    next_visit_date = CASE WHEN p_status = 'completed' AND p_next_visit_date IS NOT NULL THEN p_next_visit_date ELSE next_visit_date END
+  WHERE id = p_token_id
+    AND hospital_id = v_session.hospital_id
+  RETURNING * INTO v_token;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Token not found.';
+  END IF;
+
+  RETURN to_jsonb(v_token);
+END;
+$$;
+
+-- I. Advance Doctor Queue (Complete current & Call Next)
+CREATE OR REPLACE FUNCTION public.advance_doctor_queue_v2(
+  p_session_token text,
   p_doctor_id uuid,
   p_complete_current boolean DEFAULT true,
   p_visit_notes text DEFAULT NULL,
@@ -530,23 +853,22 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
   v_completed_id uuid;
   v_next_token public.tokens%ROWTYPE;
 BEGIN
-  IF NOT public.is_hospital_member(p_hospital_id) THEN
-    RAISE EXCEPTION 'Access denied.';
-  END IF;
+  v_session := public.require_hospital_session(p_session_token);
 
   IF p_complete_current THEN
     UPDATE public.tokens
     SET
       status = 'completed',
       completed_at = now(),
-      visit_notes = COALESCE(NULLIF(trim(p_visit_notes), ''), visit_notes),
+      visit_notes = COALESCE(NULLIF(trim(COALESCE(p_visit_notes, '')), ''), visit_notes),
       next_visit_date = COALESCE(p_next_visit_date, next_visit_date)
     WHERE id = (
       SELECT id FROM public.tokens
-      WHERE hospital_id = p_hospital_id
+      WHERE hospital_id = v_session.hospital_id
         AND doctor_id = p_doctor_id
         AND queue_date = CURRENT_DATE
         AND status IN ('in_consultation', 'called')
@@ -558,10 +880,9 @@ BEGIN
     RETURNING id INTO v_completed_id;
   END IF;
 
-  -- Pick next waiting patient (emergency priority first, then earliest token)
   SELECT * INTO v_next_token
   FROM public.tokens
-  WHERE hospital_id = p_hospital_id
+  WHERE hospital_id = v_session.hospital_id
     AND doctor_id = p_doctor_id
     AND queue_date = CURRENT_DATE
     AND status = 'waiting'
@@ -582,7 +903,162 @@ BEGIN
 END;
 $$;
 
--- E. Public Patient Live Tracking Status (Called by /track/:tracking_code)
+-- J. Search CRM Patients by Mobile / Name
+CREATE OR REPLACE FUNCTION public.search_crm_patients(
+  p_session_token text,
+  p_search text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+  v_term text := trim(COALESCE(p_search, ''));
+  v_patients jsonb;
+BEGIN
+  v_session := public.require_hospital_session(p_session_token);
+
+  SELECT COALESCE(jsonb_agg(sub), '[]'::jsonb)
+  INTO v_patients
+  FROM (
+    SELECT p.*
+    FROM public.patients p
+    WHERE p.hospital_id = v_session.hospital_id
+      AND (
+        v_term = ''
+        OR p.mobile ILIKE '%' || v_term || '%'
+        OR p.name ILIKE '%' || v_term || '%'
+      )
+    ORDER BY p.updated_at DESC
+    LIMIT 50
+  ) sub;
+
+  RETURN v_patients;
+END;
+$$;
+
+-- K. Get Patient Full Visit History
+CREATE OR REPLACE FUNCTION public.get_patient_visit_history(
+  p_session_token text,
+  p_patient_id uuid
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+  v_history jsonb;
+BEGIN
+  v_session := public.require_hospital_session(p_session_token);
+
+  SELECT COALESCE(jsonb_agg(t ORDER BY t.issued_at DESC), '[]'::jsonb)
+  INTO v_history
+  FROM public.tokens t
+  WHERE t.hospital_id = v_session.hospital_id
+    AND t.patient_id = p_patient_id;
+
+  RETURN v_history;
+END;
+$$;
+
+-- L. Add Doctor & Update Doctor Status
+CREATE OR REPLACE FUNCTION public.add_doctor_v2(
+  p_session_token text,
+  p_name text,
+  p_specialty text DEFAULT 'General Physician',
+  p_room_number text DEFAULT 'Room 1',
+  p_avg_consult_mins integer DEFAULT 10
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+  v_doctor public.doctors%ROWTYPE;
+BEGIN
+  v_session := public.require_hospital_session(p_session_token);
+
+  INSERT INTO public.doctors (hospital_id, name, specialty, room_number, avg_consult_mins)
+  VALUES (
+    v_session.hospital_id,
+    trim(p_name),
+    COALESCE(NULLIF(trim(COALESCE(p_specialty, '')), ''), 'General Physician'),
+    COALESCE(NULLIF(trim(COALESCE(p_room_number, '')), ''), 'Room 1'),
+    LEAST(120, GREATEST(2, COALESCE(p_avg_consult_mins, 10)))
+  )
+  RETURNING * INTO v_doctor;
+
+  RETURN to_jsonb(v_doctor);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.update_doctor_status_v2(
+  p_session_token text,
+  p_doctor_id uuid,
+  p_status text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+  v_doctor public.doctors%ROWTYPE;
+BEGIN
+  v_session := public.require_hospital_session(p_session_token);
+
+  UPDATE public.doctors
+  SET status = p_status
+  WHERE id = p_doctor_id
+    AND hospital_id = v_session.hospital_id
+  RETURNING * INTO v_doctor;
+
+  RETURN to_jsonb(v_doctor);
+END;
+$$;
+
+-- M. Update Hospital Settings
+CREATE OR REPLACE FUNCTION public.update_hospital_settings_v2(
+  p_session_token text,
+  p_phone text DEFAULT NULL,
+  p_address text DEFAULT NULL,
+  p_city text DEFAULT NULL,
+  p_self_checkin_enabled boolean DEFAULT true
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_session public.hospital_sessions%ROWTYPE;
+  v_hospital public.hospitals%ROWTYPE;
+BEGIN
+  v_session := public.require_hospital_session(p_session_token);
+
+  UPDATE public.hospitals
+  SET
+    phone = NULLIF(trim(COALESCE(p_phone, '')), ''),
+    address = NULLIF(trim(COALESCE(p_address, '')), ''),
+    city = NULLIF(trim(COALESCE(p_city, '')), ''),
+    self_checkin_enabled = COALESCE(p_self_checkin_enabled, true)
+  WHERE id = v_session.hospital_id
+  RETURNING * INTO v_hospital;
+
+  RETURN to_jsonb(v_hospital);
+END;
+$$;
+
+-- 7. PUBLIC PATIENT TRACKING, THANK YOU & TV RPCs (ZERO LOGIN REQUIRED)
+
+-- N. Public Patient Live Tracking Status (/track/:tracking_code)
 CREATE OR REPLACE FUNCTION public.get_public_token_status(p_tracking_code text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -673,7 +1149,7 @@ BEGIN
 END;
 $$;
 
--- F. Patient Feedback on Thank You Screen
+-- O. Patient Feedback on Thank You Screen
 CREATE OR REPLACE FUNCTION public.submit_patient_feedback(
   p_tracking_code text,
   p_rating integer,
@@ -700,7 +1176,7 @@ BEGIN
 END;
 $$;
 
--- G. Public Waiting Room TV & Self-Checkin Metadata (Zero Patient PII)
+-- P. Public Waiting Room TV & Self-Checkin Metadata (Zero Patient PII)
 CREATE OR REPLACE FUNCTION public.get_public_hospital_board(p_hospital_slug text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -753,7 +1229,7 @@ BEGIN
 END;
 $$;
 
--- H. Patient Walk-in QR Self Check-in (Respects Plan Limit & Atomic Token #)
+-- Q. Patient Walk-in QR Self Check-in (Respects Plan Limit & Atomic Token #)
 CREATE OR REPLACE FUNCTION public.self_checkin_token(
   p_hospital_slug text,
   p_doctor_id uuid,
@@ -834,16 +1310,31 @@ BEGIN
 END;
 $$;
 
--- 7. GRANTS & REALTIME PUBLICATION
-GRANT EXECUTE ON FUNCTION public.register_hospital_admin(text, text, text, text, text, text, text, text, text) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.issue_token(uuid, uuid, text, text, integer, text, text, text) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.advance_doctor_queue(uuid, uuid, boolean, text, date) TO authenticated;
+-- 8. GRANTS & REALTIME PUBLICATION
+GRANT EXECUTE ON FUNCTION public.register_hospital_with_dev_key(text, text, text, text, text, text, text, text, text, text, text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.login_hospital_account(text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_session_context(text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.logout_hospital_session(text) TO anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION public.get_reception_workspace(text, date) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.lookup_patient_by_mobile(text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.issue_token_v2(text, uuid, text, text, integer, text, text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.update_token_status_v2(text, uuid, text, text, date) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.advance_doctor_queue_v2(text, uuid, boolean, text, date) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.search_crm_patients(text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_patient_visit_history(text, uuid) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.add_doctor_v2(text, text, text, text, integer) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.update_doctor_status_v2(text, uuid, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.update_hospital_settings_v2(text, text, text, text, boolean) TO anon, authenticated;
+
 GRANT EXECUTE ON FUNCTION public.get_public_token_status(text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_patient_feedback(text, integer, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.get_public_hospital_board(text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.self_checkin_token(text, uuid, text, text) TO anon, authenticated;
 
--- Enable Supabase Realtime for both staff tables and public zero-PII queue snapshots
-ALTER PUBLICATION supabase_realtime ADD TABLE public.tokens;
-ALTER PUBLICATION supabase_realtime ADD TABLE public.doctors;
-ALTER PUBLICATION supabase_realtime ADD TABLE public.public_doctor_queues;
+-- Idempotent Realtime publication registration
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.public_doctor_queues;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
