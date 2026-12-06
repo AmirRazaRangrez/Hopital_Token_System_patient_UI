@@ -140,6 +140,13 @@ export function OnboardingPage() {
               <Stethoscope className="w-3.5 h-3.5 text-teal-600" />
               Open Doctor Console
             </Link>
+            <Link
+              to="/dev"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white font-semibold hover:bg-slate-800 transition shadow-2xs"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-teal-400" />
+              Developer Panel
+            </Link>
           </div>
         </div>
 

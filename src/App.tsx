@@ -7,6 +7,7 @@ import { PatientTrackPage } from './pages/PatientTrackPage';
 import { TvDisplayPage } from './pages/TvDisplayPage';
 import { DoctorConsolePage } from './pages/DoctorConsolePage';
 import { SelfCheckinPage } from './pages/SelfCheckinPage';
+import { DeveloperPanelPage } from './pages/DeveloperPanelPage';
 
 function ReceptionGate() {
   const { loading, sessionToken, hospital } = useAuth();
@@ -58,6 +59,7 @@ export function App() {
         <Routes>
           <Route path="/" element={<ReceptionGate />} />
           <Route path="/doctor" element={<DoctorConsolePage />} />
+          <Route path="/dev" element={<DeveloperPanelPage />} />
           <Route path="/track/:trackingCode" element={<PatientTrackPage />} />
           <Route path="/tv/:hospitalSlug" element={<TvDisplayPage />} />
           <Route path="/checkin/:hospitalSlug" element={<SelfCheckinPage />} />

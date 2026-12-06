@@ -49,9 +49,18 @@
 
 ### G. SaaS Freemium Plan & Usage Control
 - Each hospital defaults to `plan_tier = 'free'` with `monthly_token_limit = 100`.
-- `issue_token` and `self_checkin_token` count tokens issued in the current calendar month and block new tokens once the free quota is hit (`FREE_LIMIT_REACHED`), prompting an upgrade to `pro` / `enterprise`.
+- `issue_token_v2` and `self_checkin_token` count tokens issued in the current calendar month and block new tokens once the free quota is hit (`FREE_LIMIT_REACHED`), prompting an upgrade to `pro` / `enterprise`.
 
-### H. Zero-PII Public Security Model
+### H. Developer Super Admin Panel (`/dev`)
+- Protected by the Developer Password (`login_developer_panel` RPC).
+- Displays global SaaS metrics: total active hospitals, patients served today/month, approximate daily patients per hospital (`avg_patients_per_day`), and total monthly recurring SaaS revenue.
+- Allows editing any hospital's details, plan tier, monthly token limit, monthly subscription revenue, active/suspended state, login ID, and password reset (`dev_update_hospital`), plus managing OPD doctors (`dev_add_hospital_doctor`, `dev_update_doctor`).
+
+### I. Multi-Doctor OPD Queues & Respective Patient Links
+- Hospitals can add, edit, and manage multiple doctors (`add_doctor_v2`, `update_doctor_v2`) with independent token counters per doctor.
+- Token Desk shows live per-doctor queue summary cards with 1-click **Next** per doctor, and each doctor has a dedicated check-in link (`/checkin/:slug?doctor=:id`) alongside patient-specific live tracking links (`/track/:code`).
+
+### J. Zero-PII Public Security Model
 - `patients` and `tokens` tables are locked behind strict **Row-Level Security (RLS)** so anonymous users can **never** list patient names or phone numbers.
 - Live updates for `/track/...` and `/tv/...` subscribe to `public_doctor_queues`, a trigger-maintained table holding **only** token numbers and waiting counts (zero PII).
 

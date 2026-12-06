@@ -22,6 +22,9 @@ export interface Hospital {
   city: string | null;
   plan_tier: PlanTier;
   monthly_token_limit: number;
+  monthly_price?: number;
+  currency?: string;
+  is_active?: boolean;
   self_checkin_enabled: boolean;
   created_by: string | null;
   created_at: string;

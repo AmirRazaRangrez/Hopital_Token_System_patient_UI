@@ -76,8 +76,9 @@ export function buildTvUrl(hospitalSlug: string): string {
   return `${getPublicBaseUrl()}/tv/${hospitalSlug}`;
 }
 
-export function buildCheckinUrl(hospitalSlug: string): string {
-  return `${getPublicBaseUrl()}/checkin/${hospitalSlug}`;
+export function buildCheckinUrl(hospitalSlug: string, doctorId?: string): string {
+  const base = `${getPublicBaseUrl()}/checkin/${hospitalSlug}`;
+  return doctorId ? `${base}?doctor=${encodeURIComponent(doctorId)}` : base;
 }
 
 export function buildWhatsAppShareUrl(params: {

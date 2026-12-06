@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Activity, Clock, Phone, Stethoscope, User } from 'lucide-react';
 import { getErrorMessage, supabase } from '../lib/supabase';
 import type { PublicDoctorQueue } from '../types/database';
@@ -17,6 +17,8 @@ interface BoardResponse {
 
 export function SelfCheckinPage() {
   const { hospitalSlug } = useParams<{ hospitalSlug: string }>();
+  const [searchParams] = useSearchParams();
+  const preselectedDoctorId = searchParams.get('doctor');
   const navigate = useNavigate();
 
   const [board, setBoard] = useState<BoardResponse | null>(null);
@@ -35,12 +37,18 @@ export function SelfCheckinPage() {
         if (data) {
           const parsed = data as BoardResponse;
           setBoard(parsed);
-          const firstAvail = parsed.queues.find((q) => q.doctor_status !== 'closed');
+          const matchedPreselected = preselectedDoctorId
+            ? parsed.queues.find(
+                (q) => q.doctor_id === preselectedDoctorId && q.doctor_status !== 'closed'
+              )
+            : undefined;
+          const firstAvail =
+            matchedPreselected || parsed.queues.find((q) => q.doctor_status !== 'closed');
           if (firstAvail) setDoctorId(firstAvail.doctor_id);
         }
         setLoading(false);
       });
-  }, [hospitalSlug]);
+  }, [hospitalSlug, preselectedDoctorId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

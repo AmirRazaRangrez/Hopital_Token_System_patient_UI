@@ -9,6 +9,7 @@ import {
   Clock,
   Copy,
   Download,
+  Edit3,
   ExternalLink,
   History,
   LogOut,
@@ -22,6 +23,7 @@ import {
   Sparkles,
   Stethoscope,
   Ticket,
+  Trash2,
   Tv,
   Users,
   Volume2,
@@ -98,6 +100,12 @@ export function ReceptionDashboard() {
   const [newDocRoom, setNewDocRoom] = useState('');
   const [newDocMins, setNewDocMins] = useState('10');
   const [savingDoctor, setSavingDoctor] = useState(false);
+  const [editingDocId, setEditingDocId] = useState<string | null>(null);
+  const [editDocName, setEditDocName] = useState('');
+  const [editDocSpecialty, setEditDocSpecialty] = useState('');
+  const [editDocRoom, setEditDocRoom] = useState('');
+  const [editDocMins, setEditDocMins] = useState('10');
+  const [copiedDocLink, setCopiedDocLink] = useState<string | null>(null);
 
   // Settings State
   const [publicUrlInput, setPublicUrlInput] = useState(() => getPublicBaseUrl());
@@ -332,6 +340,48 @@ export function ReceptionDashboard() {
     await fetchCoreData();
   };
 
+  const startEditingDoctor = (doc: Doctor) => {
+    setEditingDocId(doc.id);
+    setEditDocName(doc.name);
+    setEditDocSpecialty(doc.specialty);
+    setEditDocRoom(doc.room_number);
+    setEditDocMins(String(doc.avg_consult_mins));
+  };
+
+  const handleSaveDoctorEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sessionToken || !editingDocId) return;
+    await supabase.rpc('update_doctor_v2', {
+      p_session_token: sessionToken,
+      p_doctor_id: editingDocId,
+      p_name: editDocName,
+      p_specialty: editDocSpecialty,
+      p_room_number: editDocRoom,
+      p_avg_consult_mins: Math.max(2, parseInt(editDocMins, 10) || 10),
+      p_is_active: true,
+    });
+    setEditingDocId(null);
+    await fetchCoreData();
+  };
+
+  const handleArchiveDoctor = async (doc: Doctor) => {
+    if (!sessionToken || doctors.length <= 1) return;
+    await supabase.rpc('update_doctor_v2', {
+      p_session_token: sessionToken,
+      p_doctor_id: doc.id,
+      p_name: doc.name,
+      p_specialty: doc.specialty,
+      p_room_number: doc.room_number,
+      p_avg_consult_mins: doc.avg_consult_mins,
+      p_is_active: false,
+    });
+    if (selectedDoctorId === doc.id) {
+      const remaining = doctors.find((d) => d.id !== doc.id);
+      setSelectedDoctorId(remaining?.id || '');
+    }
+    await fetchCoreData();
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!sessionToken) return;
@@ -543,11 +593,71 @@ export function ReceptionDashboard() {
                 <p className="text-xs font-medium text-slate-500">Completed Today</p>
                 <p className="text-2xl font-extrabold text-emerald-600 mt-1">{stats.completed}</p>
               </div>
-              <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs">
-                <p className="text-xs font-medium text-slate-500">Active Doctors</p>
-                <p className="text-2xl font-extrabold text-slate-900 mt-1">{doctors.length}</p>
+              <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-2xs flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-medium text-slate-500">OPD Doctors</p>
+                  <p className="text-2xl font-extrabold text-slate-900 mt-1">{doctors.length}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('doctors')}
+                  className="px-2.5 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-700 text-xs font-bold transition"
+                >
+                  + Manage
+                </button>
               </div>
             </div>
+
+            {/* Per-Doctor Live OPD Queue Strip */}
+            {doctors.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {doctors.map((doc) => {
+                  const docQueue = todayTokens.filter((t) => t.doctor_id === doc.id);
+                  const serving =
+                    docQueue.find((t) => t.status === 'in_consultation') ||
+                    docQueue.find((t) => t.status === 'called');
+                  const waitingCount = docQueue.filter((t) => t.status === 'waiting').length;
+                  const isFiltered = queueDoctorFilter === doc.id;
+
+                  return (
+                    <div
+                      key={doc.id}
+                      onClick={() => setQueueDoctorFilter(isFiltered ? 'all' : doc.id)}
+                      className={`cursor-pointer p-4 rounded-2xl border transition flex items-center justify-between gap-3 ${
+                        isFiltered
+                          ? 'bg-teal-50/70 border-teal-500 ring-2 ring-teal-500/15'
+                          : 'bg-white border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <p className="text-sm font-bold text-slate-900 truncate">{doc.name}</p>
+                          <DoctorStatusBadge status={doc.status} />
+                        </div>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {doc.room_number} • Serving:{' '}
+                          <strong className="text-slate-900">
+                            {serving ? `#${serving.token_number}` : '—'}
+                          </strong>{' '}
+                          • Waiting: <strong className="text-amber-700">{waitingCount}</strong>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleCallNextForDoctor(doc.id);
+                        }}
+                        disabled={waitingCount === 0 && !serving}
+                        className="shrink-0 px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold disabled:opacity-40 transition"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
               {/* Issue Token Card */}
@@ -1021,13 +1131,13 @@ export function ReceptionDashboard() {
               <div className="lg:col-span-7 space-y-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-5">
                   <h3 className="text-sm font-bold text-slate-900 mb-3">Add New Doctor / OPD</h3>
-                  <form onSubmit={handleAddDoctor} className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                  <form onSubmit={handleAddDoctor} className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
                     <input
                       type="text"
                       required
                       value={newDocName}
                       onChange={(e) => setNewDocName(e.target.value)}
-                      placeholder="Dr. Name"
+                      placeholder="Dr. Name *"
                       className="px-3 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-teal-500"
                     />
                     <input
@@ -1044,6 +1154,16 @@ export function ReceptionDashboard() {
                       placeholder="Room 2"
                       className="px-3 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-teal-500"
                     />
+                    <input
+                      type="number"
+                      min={2}
+                      max={120}
+                      value={newDocMins}
+                      onChange={(e) => setNewDocMins(e.target.value)}
+                      placeholder="Mins/pt"
+                      title="Average consultation minutes per patient"
+                      className="px-3 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-teal-500"
+                    />
                     <button
                       type="submit"
                       disabled={savingDoctor}
@@ -1055,41 +1175,125 @@ export function ReceptionDashboard() {
                 </div>
 
                 <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100">
-                  {doctors.map((doc) => (
-                    <div
-                      key={doc.id}
-                      className="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-                    >
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <p className="text-sm font-bold text-slate-900">{doc.name}</p>
-                          <DoctorStatusBadge status={doc.status} />
-                        </div>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          {doc.specialty} • {doc.room_number} • ~{doc.avg_consult_mins} mins/patient
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        {(['available', 'on_break', 'closed'] as const).map((st) => (
-                          <button
-                            key={st}
-                            onClick={() => handleToggleDoctorStatus(doc, st)}
-                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition ${
-                              doc.status === st
-                                ? 'bg-slate-900 text-white border-slate-900'
-                                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                            }`}
+                  {doctors.map((doc) => {
+                    const docCheckinUrl = buildCheckinUrl(hospital.slug, doc.id);
+                    const isEditingThis = editingDocId === doc.id;
+                    return (
+                      <div key={doc.id} className="p-4 space-y-3">
+                        {isEditingThis ? (
+                          <form
+                            onSubmit={handleSaveDoctorEdit}
+                            className="grid grid-cols-1 sm:grid-cols-5 gap-2 items-center"
                           >
-                            {st === 'available'
-                              ? 'Available'
-                              : st === 'on_break'
-                              ? 'Break'
-                              : 'Closed'}
-                          </button>
-                        ))}
+                            <input
+                              type="text"
+                              required
+                              value={editDocName}
+                              onChange={(e) => setEditDocName(e.target.value)}
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                            />
+                            <input
+                              type="text"
+                              value={editDocSpecialty}
+                              onChange={(e) => setEditDocSpecialty(e.target.value)}
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                            />
+                            <input
+                              type="text"
+                              value={editDocRoom}
+                              onChange={(e) => setEditDocRoom(e.target.value)}
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                            />
+                            <input
+                              type="number"
+                              min={2}
+                              max={120}
+                              value={editDocMins}
+                              onChange={(e) => setEditDocMins(e.target.value)}
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                            />
+                            <div className="flex gap-1.5">
+                              <button
+                                type="submit"
+                                className="px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-bold"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingDocId(null)}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        ) : (
+                          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <p className="text-sm font-bold text-slate-900">{doc.name}</p>
+                                <DoctorStatusBadge status={doc.status} />
+                              </div>
+                              <p className="text-xs text-slate-500 mt-0.5">
+                                {doc.specialty} • {doc.room_number} • ~{doc.avg_consult_mins}{' '}
+                                mins/patient
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {(['available', 'on_break', 'closed'] as const).map((st) => (
+                                <button
+                                  key={st}
+                                  onClick={() => handleToggleDoctorStatus(doc, st)}
+                                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition ${
+                                    doc.status === st
+                                      ? 'bg-slate-900 text-white border-slate-900'
+                                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  {st === 'available'
+                                    ? 'Available'
+                                    : st === 'on_break'
+                                    ? 'Break'
+                                    : 'Closed'}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  navigator.clipboard.writeText(docCheckinUrl);
+                                  setCopiedDocLink(doc.id);
+                                  setTimeout(() => setCopiedDocLink(null), 2000);
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 text-[11px] font-semibold"
+                                title="Copy direct self check-in link for this doctor"
+                              >
+                                {copiedDocLink === doc.id ? 'Link Copied!' : 'Check-In Link'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startEditingDoctor(doc)}
+                                className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100"
+                                title="Edit Doctor"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              {doctors.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleArchiveDoctor(doc)}
+                                  className="p-1.5 rounded-lg border border-slate-200 text-rose-500 hover:bg-rose-50"
+                                  title="Remove Doctor"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
