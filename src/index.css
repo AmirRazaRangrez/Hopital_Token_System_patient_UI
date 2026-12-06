@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+}
+
+/* Clean thermal / A5 slip printing */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #printable-token-slip,
+  #printable-token-slip * {
+    visibility: visible;
+  }
+  #printable-token-slip {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 80mm;
+    padding: 8mm;
+    background: white;
+    color: black;
+  }
+}
