@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Activity, Clock, Phone, Stethoscope, User } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { getErrorMessage, supabase } from '../lib/supabase';
 import type { PublicDoctorQueue } from '../types/database';
 
 interface BoardResponse {
@@ -60,7 +60,7 @@ export function SelfCheckinPage() {
       const result = data as { tracking_code: string };
       navigate(`/track/${result.tracking_code}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to generate token.');
+      setError(getErrorMessage(err, 'Unable to generate token.'));
       setSubmitting(false);
     }
   };

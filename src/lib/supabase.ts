@@ -25,6 +25,15 @@ export const supabase = createClient(
 
 const PUBLIC_URL_STORAGE_KEY = 'medqueue_public_base_url';
 
+export function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.trim()) return msg;
+  }
+  return fallback;
+}
+
 export function getPublicBaseUrl(): string {
   try {
     const saved = localStorage.getItem(PUBLIC_URL_STORAGE_KEY);

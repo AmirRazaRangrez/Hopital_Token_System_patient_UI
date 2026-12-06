@@ -10,7 +10,7 @@ import {
   Stethoscope,
   UserPlus,
 } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { getErrorMessage, supabase } from '../lib/supabase';
 import { useAuth } from '../hooks/useAuth';
 import type { FacilityType } from '../types/database';
 
@@ -84,7 +84,7 @@ export function OnboardingPage() {
 
       await refreshHospitalContext();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to register hospital.');
+      setError(getErrorMessage(err, 'Failed to register hospital.'));
     } finally {
       setLoading(false);
     }
@@ -105,7 +105,7 @@ export function OnboardingPage() {
       if (signInErr) throw signInErr;
       await refreshHospitalContext();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid email or admin password.');
+      setError(getErrorMessage(err, 'Invalid email or admin password.'));
     } finally {
       setLoading(false);
     }

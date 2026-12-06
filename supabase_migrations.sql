@@ -401,7 +401,7 @@ BEGIN
 END;
 $$;
 
--- B. Generate Safe Random Tracking Code
+-- B. Generate Safe Random Tracking Code (uses pg_catalog built-ins only)
 CREATE OR REPLACE FUNCTION public.generate_tracking_code()
 RETURNS text
 LANGUAGE plpgsql
@@ -409,7 +409,7 @@ AS $$
 DECLARE
   v_code text;
 BEGIN
-  v_code := 'tk-' || substr(encode(gen_random_bytes(5), 'hex'), 1, 10);
+  v_code := 'tk-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 10);
   RETURN v_code;
 END;
 $$;

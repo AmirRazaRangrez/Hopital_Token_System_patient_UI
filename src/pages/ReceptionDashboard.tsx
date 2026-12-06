@@ -29,6 +29,7 @@ import {
 import {
   buildCheckinUrl,
   buildTvUrl,
+  getErrorMessage,
   getPublicBaseUrl,
   setPublicBaseUrl,
   supabase,
@@ -293,7 +294,7 @@ export function ReceptionDashboard() {
       setMatchedPatient(null);
       await fetchCoreData();
     } catch (err) {
-      setIssueError(err instanceof Error ? err.message : 'Could not issue token.');
+      setIssueError(getErrorMessage(err, 'Could not issue token.'));
     } finally {
       setIssuing(false);
     }
