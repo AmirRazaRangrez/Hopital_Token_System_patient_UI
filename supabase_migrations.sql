@@ -1338,3 +1338,6 @@ BEGIN
   ALTER PUBLICATION supabase_realtime ADD TABLE public.public_doctor_queues;
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
+
+-- Refresh PostgREST API schema cache immediately
+NOTIFY pgrst, 'reload schema';
